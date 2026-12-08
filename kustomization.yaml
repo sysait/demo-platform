@@ -3,6 +3,7 @@ kind: Kustomization
 
 resources:
   - snake-app.yaml
+  - prec-app.yaml
 
 generatorOptions:
   disableNameSuffixHash: true
