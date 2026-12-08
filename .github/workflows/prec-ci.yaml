@@ -1,0 +1,50 @@
+name: PREC Build & Push Image
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "prec/**"
+      - ".github/workflows/prec-ci.yaml"
+  workflow_dispatch:
+
+env:
+  REGISTRY: ghcr.io
+  IMAGE_NAME: ${{ github.repository }}/prec
+
+jobs:
+  test-and-push:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v7
+
+      - name: Set up Go
+        uses: actions/setup-go@v6
+        with:
+          go-version: "1.27.4"
+          cache-dependency-path: prec/go.sum
+
+      - name: Run unit & E2E tests
+        working-directory: prec
+        run: go test ./... -v -race -count=1
+
+      - name: Log in to GHCR
+        run: echo "${{ secrets.GITHUB_TOKEN }}" | docker login "${{ env.REGISTRY }}" -u "${{ github.actor }}" --password-stdin
+
+      - name: Build & push image
+        run: |
+          SHORT_SHA="${GITHUB_SHA::7}"
+          docker build \
+            --file prec/Dockerfile \
+            --tag "${REGISTRY}/${IMAGE_NAME}:main" \
+            --tag "${REGISTRY}/${IMAGE_NAME}:latest" \
+            --tag "${REGISTRY}/${IMAGE_NAME}:main-${SHORT_SHA}" \
+            prec
+          docker push "${REGISTRY}/${IMAGE_NAME}:main"
+          docker push "${REGISTRY}/${IMAGE_NAME}:latest"
+          docker push "${REGISTRY}/${IMAGE_NAME}:main-${SHORT_SHA}"
