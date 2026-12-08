@@ -1,3 +1,4 @@
+# shortcut: initContainer fetches SHA256-verified release binary while ghcr-packages secret is absent in mdm-demo; switch back to ghcr.io/sysait/demo-platform/prec image once package visibility is set to public
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -16,31 +17,69 @@ spec:
       annotations:
         prometheus.io/scrape: "false"
     spec:
-      imagePullSecrets:
-        - name: ghcr-packages
       securityContext:
         runAsNonRoot: true
         runAsUser: 1000
+        runAsGroup: 1000
+        fsGroup: 1000
         seccompProfile:
           type: RuntimeDefault
+      volumes:
+        - name: app-bin
+          emptyDir: {}
+        - name: tmp
+          emptyDir: {}
+      initContainers:
+        - name: fetch-prec
+          image: curlimages/curl:8.14.1
+          command: ["sh", "-ec"]
+          args:
+            - |
+              curl -fsSL "https://github.com/sysait/demo-platform/releases/download/prec-v0.1.0/prec-linux-amd64" -o /app/prec
+              echo "1fb412b5cceb52362cb500246b4e4638e3b310b5ca5ed578c0971f31f59e08d5  /app/prec" | sha256sum -c -
+              chmod 0755 /app/prec
+          volumeMounts:
+            - name: app-bin
+              mountPath: /app
+          resources:
+            requests:
+              cpu: 50m
+              memory: 64Mi
+            limits:
+              cpu: 200m
+              memory: 128Mi
+          securityContext:
+            privileged: false
+            allowPrivilegeEscalation: false
+            runAsNonRoot: true
+            capabilities:
+              drop: ["ALL"]
+            seccompProfile:
+              type: RuntimeDefault
       containers:
         - name: prec
-          image: ghcr.io/sysait/demo-platform/prec:main-efa9215
-          imagePullPolicy: IfNotPresent
+          image: alpine:20261128
+          command: ["/app/prec", "serve", "--addr", ":8080"]
           ports:
             - name: http
               containerPort: 8080
+          volumeMounts:
+            - name: app-bin
+              mountPath: /app
+              readOnly: true
+            - name: tmp
+              mountPath: /tmp
           readinessProbe:
             httpGet:
               path: /health
               port: 8080
-            initialDelaySeconds: 5
+            initialDelaySeconds: 3
             periodSeconds: 10
           livenessProbe:
             httpGet:
               path: /health
               port: 8080
-            initialDelaySeconds: 15
+            initialDelaySeconds: 10
             periodSeconds: 20
           resources:
             requests:
@@ -53,6 +92,7 @@ spec:
             privileged: false
             allowPrivilegeEscalation: false
             runAsNonRoot: true
+            readOnlyRootFilesystem: true
             capabilities:
               drop: ["ALL"]
             seccompProfile:
