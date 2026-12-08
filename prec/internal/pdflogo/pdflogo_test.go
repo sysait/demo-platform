@@ -204,3 +204,142 @@ func TestProcessBytesRemovesVectorFormLogo(t *testing.T) {
 		t.Fatalf("expected 0 remaining XObjects, got %+v", reInspect.Detections)
 	}
 }
+
+func TestProcessBytesRemovesCADInlineVectorLogoAndPreservesDrawing(t *testing.T) {
+	ctx := context.Background()
+
+	// Helper to build a closed filled + stroked polygon path with N vertices inside [x0,y0,x1,y1]
+	buildPolygonOps := func(x0, y0, x1, y1 float64, pts int, fillOp string) string {
+		var b bytes.Buffer
+		fmt.Fprintf(&b, "%.2f %.2f m\n", x0, y0)
+		for i := 1; i < pts-1; i++ {
+			tVal := float64(i) / float64(pts-1)
+			px := x0 + (x1-x0)*tVal
+			py := y0
+			if i%2 == 1 {
+				py = y1
+			}
+			fmt.Fprintf(&b, "%.2f %.2f l\n", px, py)
+		}
+		fmt.Fprintf(&b, "%.2f %.2f l\nh\n%s\n", x1, y0, fillOp)
+		return b.String()
+	}
+
+	// Stream 1: Invisible 3 Tr searchable text layer + outlined bold text glyphs + arrowheads + border triangle + first half of split CNH logo
+	var s1 bytes.Buffer
+	s1.WriteString("BT /F1 18 Tf 3 Tr 1 0 0 1 1407 4 Tm (NOT FOR PRODUCTION) Tj 1 0 0 1 1389 40 Tm (CNH1) Tj ET\n")
+	// Vector-outlined bold text overlapping NOT FOR PRODUCTION & CNH1 (must NOT be removed)
+	s1.WriteString(buildPolygonOps(1407, 4, 1520, 22, 16, "f"))
+	s1.WriteString(buildPolygonOps(1389, 39, 1423, 52, 16, "f"))
+	// 4-pt dimension arrowhead and border triangle (must NOT be removed)
+	s1.WriteString(buildPolygonOps(256, 537, 266, 540, 4, "f"))
+	s1.WriteString(buildPolygonOps(5, 589, 28, 601, 4, "f"))
+	// Complex filled shape in center of sheet (must NOT be removed)
+	s1.WriteString(buildPolygonOps(780, 580, 860, 620, 12, "f"))
+	s1.WriteString(buildPolygonOps(790, 585, 850, 615, 14, "f"))
+	// Title-block horizontal border lines surrounding logo cell (must NOT be removed)
+	s1.WriteString("0.5 w 1292 164 m 1655 164 l S\n")
+	s1.WriteString("1292 193 m 1655 193 l S\n")
+	// First part of CNH vector logo at [1301, 167, 1369, 190], ending mid-path across stream boundary
+	s1.WriteString("0.28 w\n")
+	s1.WriteString(buildPolygonOps(1301.2, 167.3, 1322.9, 190.0, 14, "f"))
+	s1.WriteString(buildPolygonOps(1301.2, 167.3, 1322.9, 190.0, 14, "S"))
+	s1.WriteString(buildPolygonOps(1301.3, 180.7, 1313.0, 184.3, 10, "f"))
+	s1.WriteString(buildPolygonOps(1301.3, 180.7, 1313.0, 184.3, 10, "S"))
+	s1.WriteString(buildPolygonOps(1301.2, 176.5, 1309.1, 182.5, 8, "f"))
+	s1.WriteString("1324.8 167.3 m 1340.0 190.0 l\n")
+
+	// Stream 2: Second half of split path + remaining CNH vector logo sub-shapes
+	var s2 bytes.Buffer
+	s2.WriteString("1355.0 167.3 l 1369.2 190.0 l h f\n")
+	s2.WriteString(buildPolygonOps(1324.8, 167.3, 1369.2, 190.0, 18, "f"))
+	s2.WriteString(buildPolygonOps(1324.8, 167.3, 1369.2, 190.0, 18, "S"))
+	s2.WriteString(buildPolygonOps(1324.8, 167.3, 1369.2, 190.0, 12, "f"))
+	s2.WriteString("0.8 w 336 542 m 400 542 l S\n")
+
+	stream1 := s1.String()
+	stream2 := s2.String()
+
+	objs := []testPDFObj{
+		{id: 1, body: "<< /Type /Catalog /Pages 2 0 R >>"},
+		{id: 2, body: "<< /Type /Pages /Kids [3 0 R] /Count 1 >>"},
+		{id: 3, body: "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 1684 1191] /Resources << /Font << /F1 4 0 R >> >> /Contents [5 0 R 6 0 R] >>"},
+		{id: 4, body: "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>"},
+		{id: 5, body: fmt.Sprintf("<< /Length %d >>\nstream\n%sendstream", len(stream1), stream1)},
+		{id: 6, body: fmt.Sprintf("<< /Length %d >>\nstream\n%sendstream", len(stream2), stream2)},
+	}
+
+	var buf bytes.Buffer
+	buf.WriteString("%PDF-1.4\n")
+	offsets := make([]int, len(objs)+1)
+	for _, o := range objs {
+		offsets[o.id] = buf.Len()
+		fmt.Fprintf(&buf, "%d 0 obj\n%s\nendobj\n", o.id, o.body)
+	}
+	xrefOffset := buf.Len()
+	fmt.Fprintf(&buf, "xref\n0 %d\n", len(objs)+1)
+	buf.WriteString("0000000000 65535 f \n")
+	for i := 1; i <= len(objs); i++ {
+		fmt.Fprintf(&buf, "%010d 00000 n \n", offsets[i])
+	}
+	fmt.Fprintf(&buf, "trailer\n<< /Size %d /Root 1 0 R >>\nstartxref\n%d\n%%%%EOF\n", len(objs)+1, xrefOffset)
+
+	cleaned, report, err := ProcessBytes(ctx, buf.Bytes())
+	if err != nil {
+		t.Fatalf("ProcessBytes failed on CAD PDF: %v", err)
+	}
+	if report.LogosDetected != 1 || report.LogosRemoved != 1 {
+		t.Fatalf("expected 1 detected and 1 removed logo, got %+v", report)
+	}
+	if report.Detections[0].Subtype != "VectorLogo" {
+		t.Fatalf("expected VectorLogo subtype, got %s", report.Detections[0].Subtype)
+	}
+
+	conf := model.NewDefaultConfiguration()
+	conf.ValidationMode = model.ValidationRelaxed
+	if err := api.Validate(ctx, bytes.NewReader(cleaned), conf, nil); err != nil {
+		t.Fatalf("cleaned CAD PDF failed validation: %v", err)
+	}
+
+	reInspect, err := InspectBytes(ctx, cleaned)
+	if err != nil {
+		t.Fatalf("re-inspect cleaned CAD PDF failed: %v", err)
+	}
+	if reInspect.LogosDetected != 0 {
+		t.Fatalf("expected 0 logos remaining after strip, got %+v", reInspect.Detections)
+	}
+
+	parsedCtx, err := openRelaxedContext(ctx, bytes.NewReader(cleaned))
+	if err != nil {
+		t.Fatalf("re-open cleaned CAD PDF failed: %v", err)
+	}
+	pd, _, _, err := parsedCtx.PageDict(ctx, 1, false)
+	if err != nil {
+		t.Fatalf("PageDict(1) failed: %v", err)
+	}
+	rawContent, err := parsedCtx.PageContent(pd, 1)
+	if err != nil {
+		t.Fatalf("PageContent(1) failed: %v", err)
+	}
+	for _, preserved := range []string{
+		"1292 164 m 1655 164 l S",
+		"1292 193 m 1655 193 l S",
+		"NOT FOR PRODUCTION",
+		"1407.00 4.00 m",
+		"780.00 580.00 m",
+		"336 542 m 400 542 l S",
+	} {
+		if !bytes.Contains(rawContent, []byte(preserved)) {
+			t.Fatalf("expected preserved content %q not found", preserved)
+		}
+	}
+	for _, removed := range []string{
+		"1301.20 167.30 m",
+		"1324.80 167.30 m",
+		"1369.20 167.30 l",
+	} {
+		if bytes.Contains(rawContent, []byte(removed)) {
+			t.Fatalf("expected stripped logo path %q still present", removed)
+		}
+	}
+}

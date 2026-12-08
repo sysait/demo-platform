@@ -3,6 +3,7 @@ package pdflogo
 import (
 	"bytes"
 	"math"
+	"sort"
 	"strconv"
 )
 
@@ -338,13 +339,44 @@ func stripByteRanges(src []byte, ranges [][2]int) []byte {
 	if len(ranges) == 0 {
 		return src
 	}
+	normalized := make([][2]int, 0, len(ranges))
+	for _, r := range ranges {
+		start, end := r[0], r[1]
+		if start < 0 {
+			start = 0
+		}
+		if end > len(src) {
+			end = len(src)
+		}
+		if start < end {
+			normalized = append(normalized, [2]int{start, end})
+		}
+	}
+	if len(normalized) == 0 {
+		return src
+	}
+	sort.Slice(normalized, func(i, j int) bool {
+		if normalized[i][0] != normalized[j][0] {
+			return normalized[i][0] < normalized[j][0]
+		}
+		return normalized[i][1] < normalized[j][1]
+	})
+	merged := make([][2]int, 0, len(normalized))
+	merged = append(merged, normalized[0])
+	for _, r := range normalized[1:] {
+		last := &merged[len(merged)-1]
+		if r[0] <= last[1] {
+			if r[1] > last[1] {
+				last[1] = r[1]
+			}
+			continue
+		}
+		merged = append(merged, r)
+	}
 	var buf bytes.Buffer
 	buf.Grow(len(src))
 	cursor := 0
-	for _, r := range ranges {
-		if r[0] < cursor {
-			continue
-		}
+	for _, r := range merged {
 		if r[0] > cursor {
 			buf.Write(src[cursor:r[0]])
 		}

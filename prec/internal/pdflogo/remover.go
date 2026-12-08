@@ -48,19 +48,26 @@ func ProcessBytes(c context.Context, data []byte) ([]byte, *Report, error) {
 	removedObjNrs := make(map[int]bool)
 
 	for _, cand := range plan.candidates {
-		dk := makeDictKey(cand.loc)
-		ek := xobjEntryKey{dictKey: dk, name: cand.loc.name}
+		hasXObj := cand.loc.name != ""
+		var ek xobjEntryKey
+		if hasXObj {
+			ek = xobjEntryKey{dictKey: makeDictKey(cand.loc), name: cand.loc.name}
+		}
 
 		if !cand.detection.IsLogo {
-			keptNames[ek] = true
+			if hasXObj {
+				keptNames[ek] = true
+			}
 			if cand.detection.ObjectNr > 0 {
 				keptObjNrs[cand.detection.ObjectNr] = true
 			}
 			continue
 		}
 
-		rangesByStream[cand.streamIdx] = append(rangesByStream[cand.streamIdx], [2]int{cand.opStart, cand.opEnd})
-		if cand.loc.xobjDict != nil {
+		for _, sp := range cand.spans {
+			rangesByStream[sp.streamIdx] = append(rangesByStream[sp.streamIdx], [2]int{sp.start, sp.end})
+		}
+		if hasXObj && cand.loc.xobjDict != nil {
 			removedEntries[ek] = cand.loc.xobjDict
 		}
 		if cand.detection.ObjectNr > 0 {

@@ -3,8 +3,6 @@ package pdflogo
 import (
 	"bytes"
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"fmt"
 	"io"
 	"math"
@@ -15,6 +13,10 @@ import (
 	"github.com/pdfcpu/pdfcpu/pkg/pdfcpu/model"
 	"github.com/pdfcpu/pdfcpu/pkg/pdfcpu/types"
 )
+
+func init() {
+	api.DisableConfigDir()
+}
 
 const logoScoreThreshold = 0.50
 
@@ -57,9 +59,7 @@ type xobjLocation struct {
 
 type candidate struct {
 	detection   Detection
-	streamIdx   int
-	opStart     int
-	opEnd       int
+	spans       []streamSpan
 	contentHash string
 	loc         xobjLocation
 }
@@ -128,11 +128,9 @@ func buildInspectionPlan(c context.Context, rs io.ReadSeeker) (*inspectionPlan, 
 		var stack []matrix
 		visitedForms := make(map[int]bool)
 
-		for _, st := range pageStreams {
-			sIdx := registerStream(plan, streamIndexByObjNr, st)
-			if err := scanStreamOps(c, ctx, plan, streamIndexByObjNr, pageNr, pageW, pageH, pageDict, resDict, sIdx, st.rawBytes, &ctm, &stack, visitedForms); err != nil {
-				return nil, fmt.Errorf("scan page %d stream: %w", pageNr, err)
-			}
+		rawBundle, segs := concatStreams(plan, streamIndexByObjNr, pageStreams)
+		if err := scanStreamBundle(c, ctx, plan, streamIndexByObjNr, pageNr, pageW, pageH, pageDict, resDict, segs, rawBundle, &ctm, &stack, visitedForms); err != nil {
+			return nil, fmt.Errorf("scan page %d stream: %w", pageNr, err)
 		}
 	}
 
@@ -154,7 +152,7 @@ func registerStream(plan *inspectionPlan, byObjNr map[int]int, st streamTarget) 
 	return idx
 }
 
-func scanStreamOps(
+func scanStreamBundle(
 	c context.Context,
 	ctx *model.Context,
 	plan *inspectionPlan,
@@ -162,38 +160,66 @@ func scanStreamOps(
 	pageNr int,
 	pageW, pageH float64,
 	pageDict, resDict types.Dict,
-	streamIdx int,
+	segs []streamSegment,
 	rawBytes []byte,
 	ctm *matrix,
 	stack *[]matrix,
 	visitedForms map[int]bool,
 ) error {
 	ops := parseContentOps(rawBytes)
+	ts := newTextState()
+	var textBoxes []textBox
+	var vectorPaths []vectorPath
+	pathStart := -1
+	var pathPts [][2]float64
+	hasCurve := false
+	hasClip := false
+	inlineIdx := 0
+
+	resetPath := func() {
+		pathStart = -1
+		pathPts = pathPts[:0]
+		hasCurve = false
+		hasClip = false
+	}
+
 	for _, op := range ops {
 		switch op.operator {
 		case "q":
 			*stack = append(*stack, *ctm)
+			continue
 		case "Q":
 			if len(*stack) > 0 {
 				*ctm = (*stack)[len(*stack)-1]
 				*stack = (*stack)[:len(*stack)-1]
 			}
+			continue
 		case "cm":
-			if len(op.operands) >= 6 {
-				var m matrix
-				valid := true
-				base := len(op.operands) - 6
-				for i := 0; i < 6; i++ {
-					if !op.operands[base+i].isNum {
-						valid = false
-						break
-					}
-					m[i] = op.operands[base+i].num
-				}
-				if valid {
-					*ctm = multiplyMatrix(m, *ctm)
-				}
+			if m, ok := trailingMatrix(op.operands); ok {
+				*ctm = multiplyMatrix(m, *ctm)
 			}
+			continue
+		}
+
+		if tb, ok := ts.handleOp(op, *ctm); ok {
+			textBoxes = append(textBoxes, tb)
+			continue
+		}
+		if ts.inBT || op.operator == "BT" || op.operator == "ET" {
+			continue
+		}
+
+		switch op.operator {
+		case "BI":
+			spans := mapVirtualSpan(segs, op.start, op.end)
+			if len(spans) > 0 {
+				inlineIdx++
+				bbox := transformBox(*ctm, 0, 0, 1, 1)
+				hash := sha256Hex(rawBytes[op.start:op.end])
+				cand := buildCandidate(pageNr, fmt.Sprintf("InlineImg#%d", inlineIdx), 0, "InlineImage", bbox, pageW, pageH, 0, 0, false, hash, spans, xobjLocation{})
+				plan.candidates = append(plan.candidates, cand)
+			}
+
 		case "Do":
 			if len(op.operands) == 0 {
 				continue
@@ -212,13 +238,14 @@ func scanStreamOps(
 				subtype = *s
 			}
 
+			spans := mapVirtualSpan(segs, op.start, op.end)
 			switch subtype {
 			case "Image":
 				bbox := transformBox(*ctm, 0, 0, 1, 1)
 				hash := hashStream(sd)
 				hasMask := sd.HasEntry("SMask") || sd.HasEntry("Mask")
 				pxW, pxH := intVal(sd.IntEntry("Width")), intVal(sd.IntEntry("Height"))
-				cand := buildCandidate(pageNr, xobjName, objNr, "Image", bbox, pageW, pageH, pxW, pxH, hasMask, hash, streamIdx, op.start, op.end, xobjLocation{
+				cand := buildCandidate(pageNr, xobjName, objNr, "Image", bbox, pageW, pageH, pxW, pxH, hasMask, hash, spans, xobjLocation{
 					pageDict: pageDict,
 					resDict:  resDict,
 					xobjDict: xobjDict,
@@ -245,13 +272,13 @@ func scanStreamOps(
 					if fr := resolveDictEntry(ctx, sd.Dict, "Resources"); fr != nil {
 						formRes = fr
 					}
-					fIdx := registerStream(plan, streamIndexByObjNr, streamTarget{
+					formBundle, formSegs := concatStreams(plan, streamIndexByObjNr, []streamTarget{{
 						sd:       sd,
 						objNr:    objNr,
 						rawBytes: sd.Content,
-					})
+					}})
 					var formStack []matrix
-					_ = scanStreamOps(c, ctx, plan, streamIndexByObjNr, pageNr, pageW, pageH, pageDict, formRes, fIdx, sd.Content, &composed, &formStack, visitedForms)
+					_ = scanStreamBundle(c, ctx, plan, streamIndexByObjNr, pageNr, pageW, pageH, pageDict, formRes, formSegs, formBundle, &composed, &formStack, visitedForms)
 					if objNr > 0 {
 						delete(visitedForms, objNr)
 					}
@@ -260,7 +287,7 @@ func scanStreamOps(
 				fx0, fy0, fx1, fy1 := parseBBoxEntry(sd.Dict, pageW, pageH)
 				bbox := transformBox(composed, fx0, fy0, fx1, fy1)
 				hash := hashStream(sd)
-				cand := buildCandidate(pageNr, xobjName, objNr, "Form", bbox, pageW, pageH, 0, 0, false, hash, streamIdx, op.start, op.end, xobjLocation{
+				cand := buildCandidate(pageNr, xobjName, objNr, "Form", bbox, pageW, pageH, 0, 0, false, hash, spans, xobjLocation{
 					pageDict: pageDict,
 					resDict:  resDict,
 					xobjDict: xobjDict,
@@ -270,8 +297,124 @@ func scanStreamOps(
 				})
 				plan.candidates = append(plan.candidates, cand)
 			}
+
+		case "m", "l":
+			x, okX := trailingNum(op.operands, 1)
+			y, okY := trailingNum(op.operands, 0)
+			if okX && okY {
+				if pathStart < 0 {
+					pathStart = op.start
+				}
+				tx, ty := transformPoint(*ctm, x, y)
+				pathPts = append(pathPts, [2]float64{tx, ty})
+			}
+
+		case "c":
+			if len(op.operands) >= 6 {
+				base := len(op.operands) - 6
+				valid := true
+				for i := 0; i < 6; i++ {
+					if !op.operands[base+i].isNum {
+						valid = false
+						break
+					}
+				}
+				if valid {
+					if pathStart < 0 {
+						pathStart = op.start
+					}
+					hasCurve = true
+					for i := 0; i < 6; i += 2 {
+						tx, ty := transformPoint(*ctm, op.operands[base+i].num, op.operands[base+i+1].num)
+						pathPts = append(pathPts, [2]float64{tx, ty})
+					}
+				}
+			}
+
+		case "v", "y":
+			if len(op.operands) >= 4 {
+				base := len(op.operands) - 4
+				valid := true
+				for i := 0; i < 4; i++ {
+					if !op.operands[base+i].isNum {
+						valid = false
+						break
+					}
+				}
+				if valid {
+					if pathStart < 0 {
+						pathStart = op.start
+					}
+					hasCurve = true
+					for i := 0; i < 4; i += 2 {
+						tx, ty := transformPoint(*ctm, op.operands[base+i].num, op.operands[base+i+1].num)
+						pathPts = append(pathPts, [2]float64{tx, ty})
+					}
+				}
+			}
+
+		case "re":
+			if len(op.operands) >= 4 {
+				base := len(op.operands) - 4
+				if op.operands[base].isNum && op.operands[base+1].isNum && op.operands[base+2].isNum && op.operands[base+3].isNum {
+					if pathStart < 0 {
+						pathStart = op.start
+					}
+					x := op.operands[base].num
+					y := op.operands[base+1].num
+					rw := op.operands[base+2].num
+					rh := op.operands[base+3].num
+					corners := [4][2]float64{{x, y}, {x + rw, y}, {x + rw, y + rh}, {x, y + rh}}
+					for _, pt := range corners {
+						tx, ty := transformPoint(*ctm, pt[0], pt[1])
+						pathPts = append(pathPts, [2]float64{tx, ty})
+					}
+				}
+			}
+
+		case "h":
+			if pathStart < 0 {
+				pathStart = op.start
+			}
+
+		case "W", "W*":
+			hasClip = true
+
+		default:
+			if isPaintOrEndOp(op.operator) {
+				if pathStart >= 0 && op.operator != "n" && !hasClip && len(pathPts) >= 2 {
+					minX, minY := math.Inf(1), math.Inf(1)
+					maxX, maxY := math.Inf(-1), math.Inf(-1)
+					for _, pt := range pathPts {
+						if pt[0] < minX {
+							minX = pt[0]
+						}
+						if pt[1] < minY {
+							minY = pt[1]
+						}
+						if pt[0] > maxX {
+							maxX = pt[0]
+						}
+						if pt[1] > maxY {
+							maxY = pt[1]
+						}
+					}
+					vectorPaths = append(vectorPaths, vectorPath{
+						vStart:   pathStart,
+						vEnd:     op.end,
+						bbox:     [4]float64{minX, minY, maxX, maxY},
+						ptsCount: len(pathPts),
+						hasCurve: hasCurve,
+						isFill:   isFillOp(op.operator),
+					})
+				}
+				resetPath()
+			}
 		}
 	}
+
+	vecCands := detectVectorLogos(pageNr, pageW, pageH, segs, vectorPaths, textBoxes)
+	plan.candidates = append(plan.candidates, vecCands...)
 	return nil
 }
 
@@ -285,7 +428,7 @@ func buildCandidate(
 	pxW, pxH int,
 	hasMask bool,
 	hash string,
-	streamIdx, opStart, opEnd int,
+	spans []streamSpan,
 	loc xobjLocation,
 ) candidate {
 	score, reasons, isLogo := evaluateGeometryAndPosition(bbox, pageW, pageH, subtype, pxW, pxH, hasMask)
@@ -300,9 +443,7 @@ func buildCandidate(
 			Reasons:  reasons,
 			IsLogo:   isLogo,
 		},
-		streamIdx:   streamIdx,
-		opStart:     opStart,
-		opEnd:       opEnd,
+		spans:       spans,
 		contentHash: hash,
 		loc:         loc,
 	}
@@ -541,11 +682,7 @@ func hashStream(sd *types.StreamDict) string {
 	if len(data) == 0 {
 		data = sd.Content
 	}
-	if len(data) == 0 {
-		return ""
-	}
-	sum := sha256.Sum256(data)
-	return hex.EncodeToString(sum[:])
+	return sha256Hex(data)
 }
 
 func formHasBodyText(content []byte) bool {
