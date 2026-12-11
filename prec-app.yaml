@@ -31,7 +31,7 @@ spec:
           emptyDir: {}
       initContainers:
         - name: fetch-prec
-          image: curlimages/curl:8.14.1
+          image: curlimages/curl:8.24.0
           command: ["sh", "-ec"]
           args:
             - |
