@@ -366,7 +366,7 @@ spec:
                   <div id="lockScreen">
                     <div class="lock-icon">🔒</div>
                     <p class="lock-info">
-                      Dostęp do gry jest zabezpieczony hasłem wstrzykniętym ze skarbca <b>Platform Secret Vault</b> za pomocą <code>stctl secrets</code>.
+                      Dostęp do gry jest zabezpieczony hasłem wstrzykniętym ze skarbca <b>Platform Secret Vault</b> za pomocą <code>stctl platform secrets</code>.
                     </p>
                     <div class="code-hint">
                       Domyślne hasło demonstracyjne: <b>SysAIT-Snake-2026</b>
@@ -421,17 +421,17 @@ spec:
                     "Wymagania i procedury:\\n" +
                     "1. Procedura bazowa:\\n" +
                     "   - Przed podjęciem działań przeczytaj wytyczne z zasobów MCP sysait://guides/application_bootstrap oraz sysait://guides/deployment_authoring.\\n" +
-                    "   - Zweryfikuj dostępne zasoby organizacji (stctl quota get).\\n\\n" +
+                    "   - Zweryfikuj dostępne zasoby organizacji (stctl platform quota get).\\n\\n" +
                     "2. Przygotowanie środowiska i zasobów:\\n" +
-                    "   - Utwórz dedykowany, odizolowany namespace dla środowiska (np. stctl ns create demo --type development --cpu 1 --mem 2 --storage 10).\\n" +
+                    "   - Utwórz dedykowany, odizolowany namespace dla środowiska (np. stctl platform namespaces create demo --type development --cpu 1 --mem 2 --storage 10).\\n" +
                     "   - Przygotuj manifesty Kubernetes w repozytorium Git zgodnie z zasadami platformy (non-root UID 1000, brak eskalacji uprawnień, drop ALL capabilities, zdefiniowane requests i limits, liveness/readiness probes na /health).\\n\\n" +
                     "3. Zarządzanie tajemnicami (Zero-Secret Intermediation):\\n" +
-                    "   - Wszelkie wrażliwe dane (np. hasło dostępu do aplikacji) wstrzyknij do Platform Secret Vault za pomocą stctl secrets put.\\n" +
-                    "   - Zwiąż klucz ze środowiskiem za pomocą stctl secrets bind do wskazanego sekretu Kubernetes (snake-game-secret).\\n" +
+                    "   - Wszelkie wrażliwe dane (np. hasło dostępu do aplikacji) wstrzyknij do Platform Secret Vault za pomocą stctl platform secrets put.\\n" +
+                    "   - Zwiąż klucz ze środowiskiem za pomocą stctl platform secrets bind do wskazanego sekretu Kubernetes (snake-game-secret).\\n" +
                     "   - Pamiętaj o adnotacji reloader.stakater.com/auto: \\\"true\\\" w Deployment, aby umożliwić bezprzerwową rotację hasła.\\n\\n" +
                     "4. Wdrożenie GitOps i ekspozycja:\\n" +
-                    "   - Zarejestruj i zsynchronizuj aplikację w kontrolerze GitOps (stctl apps create oraz stctl apps sync).\\n" +
-                    "   - Wystaw aplikację na świat za pomocą stctl domains expose z ograniczeniem IP do adresu wywołującego (curl -4 ifconfig.me).\\n\\n" +
+                    "   - Zarejestruj i zsynchronizuj aplikację w kontrolerze GitOps (stctl platform apps create oraz stctl platform apps sync).\\n" +
+                    "   - Wystaw aplikację na świat za pomocą stctl platform domains expose z ograniczeniem IP do adresu wywołującego (curl -4 ifconfig.me).\\n\\n" +
                     "Po zakończeniu wdrożenia przetestuj endpoint za pomocą curl, podaj publiczny URL aplikacji, hasło odblokowujące oraz przygotuj czytelny plik README.md opisujący procedurę.";
 
                   document.getElementById("promptText").textContent = agentPrompt;
@@ -480,7 +480,7 @@ spec:
                         document.getElementById("gameScreen").style.display = "flex";
                         startGame();
                       } else {
-                        err.textContent = json.message || "Błędne hasło! Sprawdź stctl secrets.";
+                        err.textContent = json.message || "Błędne hasło! Sprawdź stctl platform secrets.";
                       }
                     } catch (ex) {
                       err.textContent = "Błąd połączenia z serwerem gry.";
