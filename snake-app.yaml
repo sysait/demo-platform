@@ -36,12 +36,14 @@ spec:
                   name: platform-vars
                   key: NAMESPACE
                   optional: true
+            # Required Kubernetes Secret for public demo: snake-game-secret (key: GAME_PASSWORD).
+            # Populate via: stctl platform secrets put/bind (Zero-Secret Intermediation).
             - name: GAME_PASSWORD
               valueFrom:
                 secretKeyRef:
                   name: snake-game-secret
                   key: GAME_PASSWORD
-                  optional: true
+                  optional: false
           readinessProbe:
             httpGet:
               path: /health
@@ -76,10 +78,9 @@ spec:
               from http.server import BaseHTTPRequestHandler, HTTPServer
 
               PORT = 8080
-              DEFAULT_PASS = "SysAIT-Snake-2026"
 
               def get_password():
-                return os.environ.get("GAME_PASSWORD", DEFAULT_PASS).strip()
+                return os.environ.get("GAME_PASSWORD", "").strip()
 
               def get_namespace():
                 return os.environ.get("NAMESPACE", "demo-platform").strip()
@@ -369,7 +370,7 @@ spec:
                       Dostęp do gry jest zabezpieczony hasłem wstrzykniętym ze skarbca <b>Platform Secret Vault</b> za pomocą <code>stctl platform secrets</code>.
                     </p>
                     <div class="code-hint">
-                      Domyślne hasło demonstracyjne: <b>SysAIT-Snake-2026</b>
+                      Wymagany klucz z Platform Secret Vault: <b>snake-game-secret / GAME_PASSWORD</b>
                     </div>
                     <form id="unlockForm" onsubmit="unlockGame(event)" style="width:100%; display:flex; flex-direction:column; align-items:center; margin-top:1.2rem;">
                       <div class="input-group">
@@ -666,7 +667,7 @@ spec:
                       payload = json.loads(post_data.decode('utf-8'))
                       provided_pass = payload.get("password", "").strip()
                       expected_pass = get_password()
-                      if provided_pass == expected_pass:
+                      if expected_pass and provided_pass == expected_pass:
                         self.send_response(200)
                         self.send_header("Content-Type", "application/json")
                         self.end_headers()
